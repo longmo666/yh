@@ -30,7 +30,8 @@ fi
 
 if [ "$PROFILE" = "turbo" ]; then
   TIMEOUT="${RPOW2_TIMEOUT:-6}"
-  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-0.25}"
+  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-2}"
+  CHALLENGE_FAILURE_SLEEP="${RPOW2_CHALLENGE_FAILURE_SLEEP:-2}"
   PREFETCH="${RPOW2_PREFETCH:-1024}"
   FETCHERS="${RPOW2_FETCHERS:-128}"
   MINTERS="${RPOW2_MINTERS:-24}"
@@ -43,7 +44,8 @@ if [ "$PROFILE" = "turbo" ]; then
   ADAPT_MINT_MODE_FETCHERS="${RPOW2_ADAPT_MINT_MODE_FETCHERS:-4}"
 elif [ "$PROFILE" = "fast" ]; then
   TIMEOUT="${RPOW2_TIMEOUT:-12}"
-  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-1}"
+  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-2}"
+  CHALLENGE_FAILURE_SLEEP="${RPOW2_CHALLENGE_FAILURE_SLEEP:-2}"
   PREFETCH="${RPOW2_PREFETCH:-256}"
   FETCHERS="${RPOW2_FETCHERS:-32}"
   MINTERS="${RPOW2_MINTERS:-8}"
@@ -56,7 +58,8 @@ elif [ "$PROFILE" = "fast" ]; then
   ADAPT_MINT_MODE_FETCHERS="${RPOW2_ADAPT_MINT_MODE_FETCHERS:-2}"
 else
   TIMEOUT="${RPOW2_TIMEOUT:-45}"
-  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-3}"
+  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-2}"
+  CHALLENGE_FAILURE_SLEEP="${RPOW2_CHALLENGE_FAILURE_SLEEP:-2}"
   PREFETCH="${RPOW2_PREFETCH:-96}"
   FETCHERS="${RPOW2_FETCHERS:-8}"
   MINTERS="${RPOW2_MINTERS:-8}"
@@ -87,6 +90,8 @@ RUN_ARGS=(
   --mint-backlog 4096
   --challenge-backoff-min "$CHALLENGE_BACKOFF_MIN"
   --challenge-backoff-max "$CHALLENGE_BACKOFF_MAX"
+  --challenge-failure-sleep "$CHALLENGE_FAILURE_SLEEP"
+  --no-challenge-global-backoff
   --mint-backoff-min "$MINT_BACKOFF_MIN"
   --mint-backoff-max "$MINT_BACKOFF_MAX"
   --mint-defer-until-challenges-ratio "$MINT_DEFER_RATIO"
@@ -182,7 +187,7 @@ case "$ACTION" in
 
     : > "$PID_FILE"
     echo "starting ${LANES} GPU mining lanes log=${FLEET_LOG} pid_file=${PID_FILE}"
-    echo "internal_pipeline profile=${PROFILE} timeout=${TIMEOUT}s retry_sleep=${RETRY_SLEEP}s prefetch=${PREFETCH} challenge_workers=${FETCHERS} mint_workers=${MINTERS} challenge_backoff=${CHALLENGE_BACKOFF_MIN}-${CHALLENGE_BACKOFF_MAX}s adapt_low=${ADAPT_LOW_RATIO} adapt_high=${ADAPT_HIGH_RATIO} mint_trigger=${ADAPT_MINT_TRIGGER}"
+    echo "internal_pipeline profile=${PROFILE} timeout=${TIMEOUT}s retry_sleep=${RETRY_SLEEP}s challenge_failure_sleep=${CHALLENGE_FAILURE_SLEEP}s prefetch=${PREFETCH} challenge_workers=${FETCHERS} mint_workers=${MINTERS} challenge_global_backoff=off adapt_low=${ADAPT_LOW_RATIO} adapt_high=${ADAPT_HIGH_RATIO} mint_trigger=${ADAPT_MINT_TRIGGER}"
     for i in $(seq 1 "$LANES"); do
       setsid env RPOW2_LANE="$i" python3 -u "$MINER" run "${RUN_ARGS[@]}" >> "$FLEET_LOG" 2>&1 &
       pid="$!"

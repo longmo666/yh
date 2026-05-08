@@ -232,6 +232,7 @@ class ApiThrottle:
         min_gap: float,
         jitter: float,
         log_interval: float,
+        global_backoff: bool = True,
     ) -> None:
         self.label = label
         self.logger = logger
@@ -240,6 +241,7 @@ class ApiThrottle:
         self.min_gap = max(0.0, min_gap)
         self.jitter = max(0.0, jitter)
         self.log_interval = max(1.0, log_interval)
+        self.global_backoff = global_backoff
         self.lock = threading.Lock()
         self.next_allowed = 0.0
         self.backoff = 0.0
@@ -275,13 +277,16 @@ class ApiThrottle:
 
         with self.lock:
             self.counts[kind] += 1
-            if retryable:
+            if retryable and self.global_backoff:
                 self.backoff = min(
                     self.max_sleep,
                     max(self.base_sleep, self.backoff * 1.7 if self.backoff else self.base_sleep),
                 )
                 delay = self.backoff * (1.0 + random.uniform(0.0, self.jitter))
                 self.next_allowed = max(self.next_allowed, now_monotonic + delay)
+                self.successes = 0
+            elif retryable:
+                delay = 0.0
                 self.successes = 0
             else:
                 delay = 0.0
@@ -689,6 +694,8 @@ def challenge_fetcher(
                 logger.log(f"challenge worker {worker_id} non-retryable error: {exc}")
                 stop_event.set()
                 break
+            if args.challenge_failure_sleep > 0:
+                sleep_while_running(args.challenge_failure_sleep)
 
 
 def wait_for_mint_turn(
@@ -752,7 +759,7 @@ def mint_worker(
                         logger.log(f"mint worker {worker_id} fatal auth error: {exc}")
                         stop_event.set()
                         break
-                    if not is_retryable_api_error(exc):
+                    if not args.mint_retry_forever and not is_retryable_api_error(exc):
                         store.mark_failed(str(item["challenge_id"]), exc)
                         logger.log(
                             f"mint worker {worker_id} dropped non-retryable mint "
@@ -784,6 +791,7 @@ def command_run(args: argparse.Namespace) -> int:
         min_gap=args.challenge_min_gap,
         jitter=args.challenge_backoff_jitter,
         log_interval=args.error_log_interval,
+        global_backoff=args.challenge_global_backoff,
     )
     mint_throttle = ApiThrottle(
         label="mint",
@@ -793,6 +801,7 @@ def command_run(args: argparse.Namespace) -> int:
         min_gap=args.mint_min_gap,
         jitter=args.challenge_backoff_jitter,
         log_interval=args.error_log_interval,
+        global_backoff=False,
     )
     stop_event = threading.Event()
     challenge_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max(1, int(args.prefetch)))
@@ -1036,6 +1045,8 @@ def daemon_start(args: argparse.Namespace) -> int:
         str(args.challenge_backoff_jitter),
         "--challenge-min-gap",
         str(args.challenge_min_gap),
+        "--challenge-failure-sleep",
+        str(args.challenge_failure_sleep),
         "--mint-backoff-min",
         str(args.mint_backoff_min),
         "--mint-backoff-max",
@@ -1071,6 +1082,14 @@ def daemon_start(args: argparse.Namespace) -> int:
         command.append("--once")
     if args.max_mints:
         command.extend(["--max-mints", str(args.max_mints)])
+    if args.challenge_global_backoff:
+        command.append("--challenge-global-backoff")
+    else:
+        command.append("--no-challenge-global-backoff")
+    if args.mint_retry_forever:
+        command.append("--mint-retry-forever")
+    else:
+        command.append("--no-mint-retry-forever")
 
     log_file.parent.mkdir(parents=True, exist_ok=True)
     with log_file.open("ab", buffering=0) as log_fp:
@@ -1157,6 +1176,9 @@ def add_common_options(parser: argparse.ArgumentParser, include_lines: bool = Fa
     parser.add_argument("--challenge-backoff-max", type=float, default=60.0)
     parser.add_argument("--challenge-backoff-jitter", type=float, default=0.35)
     parser.add_argument("--challenge-min-gap", type=float, default=0.0)
+    parser.add_argument("--challenge-failure-sleep", type=float, default=0.05)
+    parser.add_argument("--challenge-global-backoff", dest="challenge_global_backoff", action="store_true", default=False)
+    parser.add_argument("--no-challenge-global-backoff", dest="challenge_global_backoff", action="store_false")
     parser.add_argument("--mint-backoff-min", type=float, default=2.0)
     parser.add_argument("--mint-backoff-max", type=float, default=60.0)
     parser.add_argument("--mint-min-gap", type=float, default=0.0)
@@ -1164,6 +1186,8 @@ def add_common_options(parser: argparse.ArgumentParser, include_lines: bool = Fa
     parser.add_argument("--mint-max-defer", type=float, default=15.0)
     parser.add_argument("--mint-priority-backlog", type=int, default=32)
     parser.add_argument("--mint-lease-seconds", type=float, default=300.0)
+    parser.add_argument("--mint-retry-forever", dest="mint_retry_forever", action="store_true", default=True)
+    parser.add_argument("--no-mint-retry-forever", dest="mint_retry_forever", action="store_false")
     parser.add_argument("--adapt-low-watermark-ratio", type=float, default=0.2)
     parser.add_argument("--adapt-high-watermark-ratio", type=float, default=0.65)
     parser.add_argument("--adapt-mint-backlog-trigger", type=int, default=16)

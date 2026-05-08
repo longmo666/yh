@@ -43,7 +43,8 @@ Default runtime is speed-first:
 RPOW2_LANES=2
 RPOW2_PROFILE=fast
 RPOW2_TIMEOUT=12
-RPOW2_RETRY_SLEEP=1
+RPOW2_RETRY_SLEEP=2
+RPOW2_CHALLENGE_FAILURE_SLEEP=2
 RPOW2_PREFETCH=256
 RPOW2_FETCHERS=32
 RPOW2_MINTERS=8
@@ -79,7 +80,8 @@ Turbo profile uses high request pressure:
 
 ```text
 RPOW2_TIMEOUT=6
-RPOW2_RETRY_SLEEP=0.25
+RPOW2_RETRY_SLEEP=2
+RPOW2_CHALLENGE_FAILURE_SLEEP=2
 RPOW2_PREFETCH=1024
 RPOW2_FETCHERS=128
 RPOW2_MINTERS=24
@@ -113,6 +115,8 @@ RPOW2_PREFETCH=96 RPOW2_FETCHERS=6 RPOW2_MINTERS=16 RPOW2_MINT_DEFER_RATIO=0.25 
 ```
 
 Solved mint jobs are persisted in `/root/rpow2_mints.sqlite3` before submission, so a restart can resume unsubmitted solutions.
+
+Mint submission is retry-forever by default. Except for login failures such as `401/403`, failed `/mint` calls remain in `/root/rpow2_mints.sqlite3` and keep retrying until the API accepts them.
 
 ## Operations
 
