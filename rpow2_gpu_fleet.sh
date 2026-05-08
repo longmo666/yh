@@ -2,24 +2,42 @@
 set -euo pipefail
 
 ACTION="${1:-status}"
-LANES="${2:-8}"
+LANES="${2:-${RPOW2_LANES:-2}}"
 MINER="/root/rpow2_gpu.py"
 FLEET_LOG="/root/rpow2_gpu_fleet.log"
 PID_FILE="/root/rpow2_gpu_fleet.pids"
 LEGACY_BASE="/root/rpow2_gpu"
-PREFETCH="${RPOW2_PREFETCH:-256}"
-FETCHERS="${RPOW2_FETCHERS:-16}"
-MINTERS="${RPOW2_MINTERS:-16}"
+PREFETCH="${RPOW2_PREFETCH:-96}"
+FETCHERS="${RPOW2_FETCHERS:-8}"
+MINTERS="${RPOW2_MINTERS:-8}"
+CHALLENGE_BACKOFF_MIN="${RPOW2_CHALLENGE_BACKOFF_MIN:-1}"
+CHALLENGE_BACKOFF_MAX="${RPOW2_CHALLENGE_BACKOFF_MAX:-60}"
+MINT_BACKOFF_MIN="${RPOW2_MINT_BACKOFF_MIN:-2}"
+MINT_BACKOFF_MAX="${RPOW2_MINT_BACKOFF_MAX:-60}"
+MINT_DEFER_RATIO="${RPOW2_MINT_DEFER_RATIO:-0.5}"
+MINT_MAX_DEFER="${RPOW2_MINT_MAX_DEFER:-15}"
+MINT_PRIORITY_BACKLOG="${RPOW2_MINT_PRIORITY_BACKLOG:-32}"
+MINT_LEASE_SECONDS="${RPOW2_MINT_LEASE_SECONDS:-300}"
+ERROR_LOG_INTERVAL="${RPOW2_ERROR_LOG_INTERVAL:-20}"
 RUN_ARGS=(
   --device 0
   --batch-iters 1024
   --progress-interval 10
-  --retry-sleep 2
+  --retry-sleep 3
   --timeout 45
   --prefetch "$PREFETCH"
   --challenge-workers "$FETCHERS"
   --mint-workers "$MINTERS"
   --mint-backlog 4096
+  --challenge-backoff-min "$CHALLENGE_BACKOFF_MIN"
+  --challenge-backoff-max "$CHALLENGE_BACKOFF_MAX"
+  --mint-backoff-min "$MINT_BACKOFF_MIN"
+  --mint-backoff-max "$MINT_BACKOFF_MAX"
+  --mint-defer-until-challenges-ratio "$MINT_DEFER_RATIO"
+  --mint-max-defer "$MINT_MAX_DEFER"
+  --mint-priority-backlog "$MINT_PRIORITY_BACKLOG"
+  --mint-lease-seconds "$MINT_LEASE_SECONDS"
+  --error-log-interval "$ERROR_LOG_INTERVAL"
 )
 
 pid_running() {
@@ -103,7 +121,7 @@ case "$ACTION" in
 
     : > "$PID_FILE"
     echo "starting ${LANES} GPU mining lanes log=${FLEET_LOG} pid_file=${PID_FILE}"
-    echo "internal_pipeline prefetch=${PREFETCH} challenge_workers=${FETCHERS} mint_workers=${MINTERS}"
+    echo "internal_pipeline prefetch=${PREFETCH} challenge_workers=${FETCHERS} mint_workers=${MINTERS} challenge_backoff=${CHALLENGE_BACKOFF_MIN}-${CHALLENGE_BACKOFF_MAX}s mint_defer_ratio=${MINT_DEFER_RATIO}"
     for i in $(seq 1 "$LANES"); do
       setsid env RPOW2_LANE="$i" python3 -u "$MINER" run "${RUN_ARGS[@]}" >> "$FLEET_LOG" 2>&1 &
       pid="$!"

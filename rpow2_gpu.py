@@ -12,18 +12,21 @@ The CUDA helper must be compiled first:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import queue
+import random
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
@@ -34,6 +37,7 @@ DEFAULT_COOKIE_FILE = Path("/root/.rpow2_cookie")
 DEFAULT_CUDA_HELPER = Path("/root/rpow2_cuda_search")
 DEFAULT_PID_FILE = Path("/root/rpow2_gpu_miner.pid")
 DEFAULT_LOG_FILE = Path("/root/rpow2_gpu_miner.log")
+DEFAULT_MINT_STORE = Path("/root/rpow2_mints.sqlite3")
 
 COOKIE_ATTR_NAMES = {
     "domain",
@@ -64,9 +68,11 @@ class LiveLogger:
     def __init__(self) -> None:
         lane = os.environ.get("RPOW2_LANE", "").strip()
         self.prefix = f"[lane {lane}] " if lane else ""
+        self.lock = threading.Lock()
 
     def log(self, message: str) -> None:
-        print(f"[{now()}] {self.prefix}{redact(message)}", flush=True)
+        with self.lock:
+            print(f"[{now()}] {self.prefix}{redact(message)}", flush=True)
 
 
 def request_stop(signum: int, _frame: Any) -> None:
@@ -169,14 +175,296 @@ class Rpow2Api:
         )
 
 
-def call_with_retry(label: str, func: Callable[[], Any], retry_sleep: float, logger: LiveLogger) -> Any:
-    while RUNNING:
-        try:
-            return func()
-        except Exception as exc:
-            logger.log(f"{label} failed: {exc}; retrying in {retry_sleep:.1f}s")
-            sleep_while_running(retry_sleep)
-    return None
+def classify_api_error(exc: Exception) -> str:
+    text = str(exc).replace("\n", " ")
+    markers = [
+        "HTTP 429",
+        "HTTP 500",
+        "HTTP 502",
+        "HTTP 503",
+        "HTTP 504",
+        "UNEXPECTED_EOF_WHILE_READING",
+        "Connection reset by peer",
+        "Remote end closed connection",
+        "timed out",
+    ]
+    for marker in markers:
+        if marker in text:
+            return marker
+    if "HTTP 401" in text:
+        return "HTTP 401"
+    if "HTTP 403" in text:
+        return "HTTP 403"
+    return text[:120]
+
+
+def is_auth_error(exc: Exception) -> bool:
+    text = str(exc)
+    return "HTTP 401" in text or "HTTP 403" in text
+
+
+def is_retryable_api_error(exc: Exception) -> bool:
+    text = str(exc)
+    retryable_markers = (
+        "HTTP 408",
+        "HTTP 429",
+        "HTTP 500",
+        "HTTP 502",
+        "HTTP 503",
+        "HTTP 504",
+        "UNEXPECTED_EOF_WHILE_READING",
+        "Connection reset by peer",
+        "Remote end closed connection",
+        "timed out",
+        "request failed",
+        "urlopen error",
+    )
+    return any(marker in text for marker in retryable_markers)
+
+
+class ApiThrottle:
+    def __init__(
+        self,
+        label: str,
+        logger: LiveLogger,
+        base_sleep: float,
+        max_sleep: float,
+        min_gap: float,
+        jitter: float,
+        log_interval: float,
+    ) -> None:
+        self.label = label
+        self.logger = logger
+        self.base_sleep = max(0.1, base_sleep)
+        self.max_sleep = max(self.base_sleep, max_sleep)
+        self.min_gap = max(0.0, min_gap)
+        self.jitter = max(0.0, jitter)
+        self.log_interval = max(1.0, log_interval)
+        self.lock = threading.Lock()
+        self.next_allowed = 0.0
+        self.backoff = 0.0
+        self.successes = 0
+        self.counts: Counter[str] = Counter()
+        self.last_emit = time.monotonic()
+
+    def wait(self, stop_event: threading.Event) -> bool:
+        while RUNNING and not stop_event.is_set():
+            with self.lock:
+                delay = self.next_allowed - time.monotonic()
+            if delay <= 0:
+                return True
+            sleep_while_running(min(delay, 0.5))
+        return False
+
+    def record_success(self) -> None:
+        with self.lock:
+            if self.backoff > 0:
+                self.successes += 1
+                if self.successes >= 3:
+                    self.backoff *= 0.5
+                    self.successes = 0
+                    if self.backoff < self.base_sleep * 0.5:
+                        self.backoff = 0.0
+            if self.min_gap > 0:
+                self.next_allowed = max(self.next_allowed, time.monotonic() + self.min_gap)
+
+    def record_failure(self, exc: Exception) -> bool:
+        retryable = is_retryable_api_error(exc)
+        kind = classify_api_error(exc)
+        now_monotonic = time.monotonic()
+
+        with self.lock:
+            self.counts[kind] += 1
+            if retryable:
+                self.backoff = min(
+                    self.max_sleep,
+                    max(self.base_sleep, self.backoff * 1.7 if self.backoff else self.base_sleep),
+                )
+                delay = self.backoff * (1.0 + random.uniform(0.0, self.jitter))
+                self.next_allowed = max(self.next_allowed, now_monotonic + delay)
+                self.successes = 0
+            else:
+                delay = 0.0
+
+            should_emit = now_monotonic - self.last_emit >= self.log_interval
+            if should_emit:
+                snapshot = dict(self.counts)
+                self.counts.clear()
+                self.last_emit = now_monotonic
+                current_backoff = self.backoff
+            else:
+                snapshot = {}
+                current_backoff = self.backoff
+
+        if should_emit:
+            details = ", ".join(f"{key}={value}" for key, value in sorted(snapshot.items()))
+            self.logger.log(
+                f"{self.label} errors: {details}; retryable={retryable} "
+                f"backoff={current_backoff:.1f}s next_delay={delay:.1f}s"
+            )
+        return retryable
+
+
+class MintStore:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self.conn = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False)
+        with self.lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_mints (
+                    challenge_id TEXT PRIMARY KEY,
+                    nonce TEXT NOT NULL,
+                    solved INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    owner TEXT,
+                    lease_until REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            columns = {
+                row[1]
+                for row in self.conn.execute("PRAGMA table_info(pending_mints)").fetchall()
+            }
+            if "owner" not in columns:
+                self.conn.execute("ALTER TABLE pending_mints ADD COLUMN owner TEXT")
+            if "lease_until" not in columns:
+                self.conn.execute("ALTER TABLE pending_mints ADD COLUMN lease_until REAL NOT NULL DEFAULT 0")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_mints_status_updated "
+                "ON pending_mints(status, updated_at)"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_mints_status_lease "
+                "ON pending_mints(status, lease_until)"
+            )
+            self.conn.commit()
+
+    def add_pending(self, challenge_id: str, nonce: str, solved: int, owner: str, lease_seconds: float) -> bool:
+        timestamp = time.time()
+        lease_until = timestamp + max(30.0, lease_seconds)
+        with self.lock:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO pending_mints
+                    (challenge_id, nonce, solved, status, owner, lease_until, created_at, updated_at)
+                VALUES (?, ?, ?, 'inflight', ?, ?, ?, ?)
+                """,
+                (challenge_id, nonce, solved, owner, lease_until, timestamp, timestamp),
+            )
+            row = self.conn.execute(
+                "SELECT status FROM pending_mints WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchone()
+            self.conn.commit()
+        return bool(row and row[0] in {"pending", "inflight"})
+
+    def claim_pending(self, limit: int, owner: str, lease_seconds: float) -> list[dict[str, Any]]:
+        timestamp = time.time()
+        lease_until = timestamp + max(30.0, lease_seconds)
+        with self.lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            rows = self.conn.execute(
+                """
+                SELECT challenge_id, nonce, solved
+                FROM pending_mints
+                WHERE status = 'pending'
+                   OR (status = 'inflight' AND lease_until < ?)
+                ORDER BY updated_at ASC
+                LIMIT ?
+                """,
+                (timestamp, max(1, limit)),
+            ).fetchall()
+            self.conn.executemany(
+                """
+                UPDATE pending_mints
+                SET status = 'inflight', owner = ?, lease_until = ?, updated_at = ?
+                WHERE challenge_id = ?
+                """,
+                [(owner, lease_until, timestamp, row[0]) for row in rows],
+            )
+            self.conn.commit()
+        return [
+            {"challenge_id": str(row[0]), "nonce": str(row[1]), "solved": int(row[2]), "queued_at": 0.0}
+            for row in rows
+        ]
+
+    def pending(self, limit: int) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.conn.execute(
+                """
+                SELECT challenge_id, nonce, solved
+                FROM pending_mints
+                WHERE status = 'pending'
+                ORDER BY updated_at ASC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        return [
+            {"challenge_id": str(row[0]), "nonce": str(row[1]), "solved": int(row[2]), "queued_at": 0.0}
+            for row in rows
+        ]
+
+    def mark_attempt(self, challenge_id: str, exc: Exception, owner: str, lease_seconds: float) -> None:
+        timestamp = time.time()
+        lease_until = timestamp + max(30.0, lease_seconds)
+        error = redact(classify_api_error(exc))
+        with self.lock:
+            self.conn.execute(
+                """
+                UPDATE pending_mints
+                SET attempts = attempts + 1,
+                    last_error = ?,
+                    status = 'inflight',
+                    owner = ?,
+                    lease_until = ?,
+                    updated_at = ?
+                WHERE (challenge_id = ? AND status = 'pending')
+                   OR (challenge_id = ? AND status = 'inflight')
+                """,
+                (error, owner, lease_until, timestamp, challenge_id, challenge_id),
+            )
+            self.conn.commit()
+
+    def mark_done(self, challenge_id: str) -> None:
+        timestamp = time.time()
+        with self.lock:
+            self.conn.execute(
+                """
+                UPDATE pending_mints
+                SET status = 'done', updated_at = ?, last_error = NULL
+                WHERE challenge_id = ?
+                """,
+                (timestamp, challenge_id),
+            )
+            self.conn.commit()
+
+    def mark_failed(self, challenge_id: str, exc: Exception) -> None:
+        timestamp = time.time()
+        error = redact(classify_api_error(exc))
+        with self.lock:
+            self.conn.execute(
+                """
+                UPDATE pending_mints
+                SET status = 'failed', last_error = ?, updated_at = ?
+                WHERE challenge_id = ?
+                """,
+                (error, timestamp, challenge_id),
+            )
+            self.conn.commit()
+
+    def close(self) -> None:
+        with self.lock:
+            self.conn.close()
 
 
 def run_cuda_search(args: argparse.Namespace, nonce_prefix: str, difficulty_bits: int, logger: LiveLogger) -> dict[str, Any] | None:
@@ -269,28 +557,72 @@ def challenge_fetcher(
     args: argparse.Namespace,
     challenge_queue: queue.Queue[dict[str, Any]],
     stop_event: threading.Event,
+    throttle: ApiThrottle,
     logger: LiveLogger,
 ) -> None:
     while RUNNING and not stop_event.is_set():
+        if not throttle.wait(stop_event):
+            break
         try:
+            if challenge_queue.full():
+                time.sleep(0.05)
+                continue
             challenge = api.challenge()
+            throttle.record_success()
             challenge_queue.put(challenge, timeout=1)
             if args.fetch_log_interval and worker_id == 1:
                 logger.log(f"prefetch queue={challenge_queue.qsize()}/{args.prefetch}")
         except queue.Full:
             continue
         except Exception as exc:
-            logger.log(f"challenge worker {worker_id} failed: {exc}; retrying in {args.retry_sleep:.1f}s")
-            sleep_while_running(args.retry_sleep)
+            if is_auth_error(exc):
+                logger.log(f"challenge worker {worker_id} fatal auth error: {exc}")
+                stop_event.set()
+                break
+            retryable = throttle.record_failure(exc)
+            if not retryable:
+                logger.log(f"challenge worker {worker_id} non-retryable error: {exc}")
+                stop_event.set()
+                break
+
+
+def wait_for_mint_turn(
+    args: argparse.Namespace,
+    challenge_queue: queue.Queue[dict[str, Any]],
+    mint_queue: queue.Queue[dict[str, Any]],
+    item: dict[str, Any],
+    stop_event: threading.Event,
+) -> bool:
+    target_challenges = int(max(0, args.prefetch) * max(0.0, args.mint_defer_until_challenges_ratio))
+    if target_challenges <= 0:
+        return True
+
+    queued_at = float(item.get("queued_at", time.time()))
+    max_defer = max(0.0, args.mint_max_defer)
+    priority_backlog = max(0, args.mint_priority_backlog)
+
+    while RUNNING and not stop_event.is_set():
+        if challenge_queue.qsize() >= target_challenges:
+            return True
+        if priority_backlog and mint_queue.qsize() + 1 >= priority_backlog:
+            return True
+        if max_defer and time.time() - queued_at >= max_defer:
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def mint_worker(
     worker_id: int,
     api: Rpow2Api,
     args: argparse.Namespace,
+    challenge_queue: queue.Queue[dict[str, Any]],
     mint_queue: queue.Queue[dict[str, Any]],
     stop_event: threading.Event,
     state: PipelineState,
+    store: MintStore,
+    throttle: ApiThrottle,
+    owner: str,
     logger: LiveLogger,
 ) -> None:
     while RUNNING and not stop_event.is_set():
@@ -300,21 +632,38 @@ def mint_worker(
             continue
 
         try:
-            minted_token = call_with_retry(
-                f"mint worker {worker_id}",
-                lambda: api.mint(str(item["challenge_id"]), str(item["nonce"])),
-                args.retry_sleep,
-                logger,
-            )
-            if minted_token is None:
+            if not wait_for_mint_turn(args, challenge_queue, mint_queue, item, stop_event):
                 continue
-            minted = state.add_minted()
-            logger.log(
-                f"minted count={minted} solved={state.solved} "
-                f"response={json.dumps(minted_token, ensure_ascii=False)}"
-            )
-            if state.should_stop(args):
-                stop_event.set()
+            while RUNNING and not stop_event.is_set():
+                if not throttle.wait(stop_event):
+                    break
+                try:
+                    minted_token = api.mint(str(item["challenge_id"]), str(item["nonce"]))
+                    throttle.record_success()
+                    store.mark_done(str(item["challenge_id"]))
+                    minted = state.add_minted()
+                    logger.log(
+                        f"minted count={minted} solved={state.solved} "
+                        f"response={json.dumps(minted_token, ensure_ascii=False)}"
+                    )
+                    if state.should_stop(args):
+                        stop_event.set()
+                    break
+                except Exception as exc:
+                    if is_auth_error(exc):
+                        logger.log(f"mint worker {worker_id} fatal auth error: {exc}")
+                        stop_event.set()
+                        break
+                    if not is_retryable_api_error(exc):
+                        store.mark_failed(str(item["challenge_id"]), exc)
+                        logger.log(
+                            f"mint worker {worker_id} dropped non-retryable mint "
+                            f"challenge_id={item['challenge_id']}: {exc}"
+                        )
+                        break
+                    store.mark_attempt(str(item["challenge_id"]), exc, owner, args.mint_lease_seconds)
+                    throttle.record_failure(exc)
+                    sleep_while_running(args.retry_sleep)
         finally:
             mint_queue.task_done()
 
@@ -325,6 +674,27 @@ def command_run(args: argparse.Namespace) -> int:
     cookie = parse_cookie_header(args.cookie_file)
     api = Rpow2Api(args.api_url, cookie, args.timeout)
     state = PipelineState()
+    store = MintStore(args.mint_store)
+    lane = os.environ.get("RPOW2_LANE", "0").strip() or "0"
+    mint_owner = f"pid={os.getpid()}:lane={lane}"
+    challenge_throttle = ApiThrottle(
+        label="challenge",
+        logger=logger,
+        base_sleep=args.challenge_backoff_min,
+        max_sleep=args.challenge_backoff_max,
+        min_gap=args.challenge_min_gap,
+        jitter=args.challenge_backoff_jitter,
+        log_interval=args.error_log_interval,
+    )
+    mint_throttle = ApiThrottle(
+        label="mint",
+        logger=logger,
+        base_sleep=args.mint_backoff_min,
+        max_sleep=args.mint_backoff_max,
+        min_gap=args.mint_min_gap,
+        jitter=args.challenge_backoff_jitter,
+        log_interval=args.error_log_interval,
+    )
     stop_event = threading.Event()
     challenge_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max(1, int(args.prefetch)))
     mint_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max(1, int(args.mint_backlog)))
@@ -333,13 +703,14 @@ def command_run(args: argparse.Namespace) -> int:
         f"gpu protocol miner starting api={args.api_url} device={args.device} "
         f"cookie_pairs={len(cookie.split('; '))} "
         f"prefetch={args.prefetch} challenge_workers={args.challenge_workers} "
-        f"mint_workers={args.mint_workers}"
+        f"mint_workers={args.mint_workers} mint_defer_ratio={args.mint_defer_until_challenges_ratio} "
+        f"mint_store={args.mint_store}"
     )
 
     fetch_threads = [
         threading.Thread(
             target=challenge_fetcher,
-            args=(worker_id, api, args, challenge_queue, stop_event, logger),
+            args=(worker_id, api, args, challenge_queue, stop_event, challenge_throttle, logger),
             daemon=True,
         )
         for worker_id in range(1, max(1, int(args.challenge_workers)) + 1)
@@ -347,7 +718,19 @@ def command_run(args: argparse.Namespace) -> int:
     mint_threads = [
         threading.Thread(
             target=mint_worker,
-            args=(worker_id, api, args, mint_queue, stop_event, state, logger),
+            args=(
+                worker_id,
+                api,
+                args,
+                challenge_queue,
+                mint_queue,
+                stop_event,
+                state,
+                store,
+                mint_throttle,
+                mint_owner,
+                logger,
+            ),
             daemon=True,
         )
         for worker_id in range(1, max(1, int(args.mint_workers)) + 1)
@@ -357,6 +740,18 @@ def command_run(args: argparse.Namespace) -> int:
         thread.start()
 
     try:
+        restored = 0
+        for pending_item in store.claim_pending(args.resume_mints, mint_owner, args.mint_lease_seconds):
+            while RUNNING and not stop_event.is_set():
+                try:
+                    mint_queue.put(pending_item, timeout=1)
+                    restored += 1
+                    break
+                except queue.Full:
+                    continue
+        if restored:
+            logger.log(f"restored pending mint jobs={restored} from {args.mint_store}")
+
         while RUNNING and not stop_event.is_set():
             try:
                 challenge = challenge_queue.get(timeout=1)
@@ -378,11 +773,13 @@ def command_run(args: argparse.Namespace) -> int:
                 break
 
             solved = state.add_solved()
+            store.add_pending(challenge_id, str(result["nonce"]), solved, mint_owner, args.mint_lease_seconds)
             mint_queue.put(
                 {
                     "challenge_id": challenge_id,
                     "nonce": str(result["nonce"]),
                     "solved": solved,
+                    "queued_at": time.time(),
                 }
             )
             logger.log(
@@ -396,6 +793,9 @@ def command_run(args: argparse.Namespace) -> int:
                 break
     finally:
         stop_event.set()
+        for thread in fetch_threads + mint_threads:
+            thread.join(timeout=2)
+        store.close()
 
     logger.log("gpu protocol miner stopped")
     return 0
@@ -512,6 +912,34 @@ def daemon_start(args: argparse.Namespace) -> int:
         str(args.mint_workers),
         "--mint-backlog",
         str(args.mint_backlog),
+        "--mint-store",
+        str(args.mint_store),
+        "--resume-mints",
+        str(args.resume_mints),
+        "--challenge-backoff-min",
+        str(args.challenge_backoff_min),
+        "--challenge-backoff-max",
+        str(args.challenge_backoff_max),
+        "--challenge-backoff-jitter",
+        str(args.challenge_backoff_jitter),
+        "--challenge-min-gap",
+        str(args.challenge_min_gap),
+        "--mint-backoff-min",
+        str(args.mint_backoff_min),
+        "--mint-backoff-max",
+        str(args.mint_backoff_max),
+        "--mint-min-gap",
+        str(args.mint_min_gap),
+        "--mint-defer-until-challenges-ratio",
+        str(args.mint_defer_until_challenges_ratio),
+        "--mint-max-defer",
+        str(args.mint_max_defer),
+        "--mint-priority-backlog",
+        str(args.mint_priority_backlog),
+        "--mint-lease-seconds",
+        str(args.mint_lease_seconds),
+        "--error-log-interval",
+        str(args.error_log_interval),
         "--fetch-log-interval",
         str(args.fetch_log_interval),
     ]
@@ -601,6 +1029,20 @@ def add_common_options(parser: argparse.ArgumentParser, include_lines: bool = Fa
     parser.add_argument("--challenge-workers", type=int, default=4)
     parser.add_argument("--mint-workers", type=int, default=4)
     parser.add_argument("--mint-backlog", type=int, default=1024)
+    parser.add_argument("--mint-store", type=Path, default=DEFAULT_MINT_STORE)
+    parser.add_argument("--resume-mints", type=int, default=4096)
+    parser.add_argument("--challenge-backoff-min", type=float, default=2.0)
+    parser.add_argument("--challenge-backoff-max", type=float, default=60.0)
+    parser.add_argument("--challenge-backoff-jitter", type=float, default=0.35)
+    parser.add_argument("--challenge-min-gap", type=float, default=0.0)
+    parser.add_argument("--mint-backoff-min", type=float, default=2.0)
+    parser.add_argument("--mint-backoff-max", type=float, default=60.0)
+    parser.add_argument("--mint-min-gap", type=float, default=0.0)
+    parser.add_argument("--mint-defer-until-challenges-ratio", type=float, default=0.5)
+    parser.add_argument("--mint-max-defer", type=float, default=15.0)
+    parser.add_argument("--mint-priority-backlog", type=int, default=32)
+    parser.add_argument("--mint-lease-seconds", type=float, default=300.0)
+    parser.add_argument("--error-log-interval", type=float, default=15.0)
     parser.add_argument("--fetch-log-interval", type=int, default=0)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--max-mints", type=int, default=0)

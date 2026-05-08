@@ -4,6 +4,8 @@ Protocol-level RPOW2 miner for NVIDIA GPU servers.
 
 The miner talks directly to `https://api.rpow2.com`, uses CUDA for SHA-256 nonce search, and runs a small API pipeline so the GPU can keep receiving new challenges without waiting for mint submission.
 
+The current defaults are tuned for changing official API behavior: challenge fetching gets priority while the challenge buffer is low, then mint submission automatically gets more throughput once the buffer is healthy. Both API paths share adaptive backoff so `503`, SSL EOF, and connection reset errors do not trigger a retry storm.
+
 ## Files
 
 - `install.sh`: one-command installer; prompts for `rpow_session`.
@@ -39,22 +41,41 @@ Default runtime:
 
 ```text
 RPOW2_LANES=2
-RPOW2_PREFETCH=256
-RPOW2_FETCHERS=16
-RPOW2_MINTERS=16
+RPOW2_PREFETCH=96
+RPOW2_FETCHERS=8
+RPOW2_MINTERS=8
+RPOW2_CHALLENGE_BACKOFF_MIN=1
+RPOW2_CHALLENGE_BACKOFF_MAX=60
+RPOW2_MINT_DEFER_RATIO=0.5
+RPOW2_MINT_MAX_DEFER=15
+RPOW2_ERROR_LOG_INTERVAL=20
 ```
 
 Override when installing:
 
 ```bash
-RPOW2_LANES=2 RPOW2_PREFETCH=512 RPOW2_FETCHERS=32 RPOW2_MINTERS=32 bash install.sh
+RPOW2_LANES=2 RPOW2_PREFETCH=128 RPOW2_FETCHERS=12 RPOW2_MINTERS=12 bash install.sh
 ```
 
 If logs show many `SSL EOF`, `Connection reset`, or `HTTP 500`, lower API pressure:
 
 ```bash
-RPOW2_PREFETCH=128 RPOW2_FETCHERS=8 RPOW2_MINTERS=8 /root/rpow2_gpu_fleet.sh restart 2
+RPOW2_PREFETCH=64 RPOW2_FETCHERS=4 RPOW2_MINTERS=2 /root/rpow2_gpu_fleet.sh restart 1
 ```
+
+If the GPU is often waiting for challenges and API errors are low, increase challenge fetch capacity first:
+
+```bash
+RPOW2_PREFETCH=128 RPOW2_FETCHERS=12 RPOW2_MINTERS=8 /root/rpow2_gpu_fleet.sh restart 2
+```
+
+If the API is stable and mint backlog is growing, tilt toward mint:
+
+```bash
+RPOW2_PREFETCH=96 RPOW2_FETCHERS=6 RPOW2_MINTERS=16 RPOW2_MINT_DEFER_RATIO=0.25 /root/rpow2_gpu_fleet.sh restart 2
+```
+
+Solved mint jobs are persisted in `/root/rpow2_mints.sqlite3` before submission, so a restart can resume unsubmitted solutions.
 
 ## Operations
 
