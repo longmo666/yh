@@ -49,6 +49,9 @@ RPOW2_FETCHERS=32
 RPOW2_MINTERS=8
 RPOW2_CHALLENGE_BACKOFF_MIN=0.5
 RPOW2_CHALLENGE_BACKOFF_MAX=12
+RPOW2_ADAPT_LOW_RATIO=0.25
+RPOW2_ADAPT_HIGH_RATIO=0.75
+RPOW2_ADAPT_MINT_TRIGGER=12
 RPOW2_MINT_DEFER_RATIO=0.5
 RPOW2_MINT_MAX_DEFER=15
 RPOW2_ERROR_LOG_INTERVAL=5
@@ -70,6 +73,25 @@ Turbo restart for slow or unstable `/challenge`:
 
 ```bash
 /root/rpow2_gpu_fleet.sh restart-turbo 2
+```
+
+Turbo profile uses high request pressure:
+
+```text
+RPOW2_TIMEOUT=6
+RPOW2_RETRY_SLEEP=0.25
+RPOW2_PREFETCH=1024
+RPOW2_FETCHERS=128
+RPOW2_MINTERS=24
+RPOW2_CHALLENGE_BACKOFF_MAX=3
+```
+
+The scheduler automatically tilts:
+
+```text
+challenge_queue low      -> spend API pressure on /challenge
+mint_backlog increasing  -> spend API pressure on /mint
+challenge_queue healthy  -> keep mining while mint drains
 ```
 
 If logs show many `SSL EOF`, `Connection reset`, or `HTTP 500`, lower API pressure:

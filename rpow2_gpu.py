@@ -551,24 +551,128 @@ class PipelineState:
             return bool(args.once and self.minted >= 1) or bool(args.max_mints and self.minted >= args.max_mints)
 
 
+class AdaptiveScheduler:
+    def __init__(self, args: argparse.Namespace, logger: LiveLogger) -> None:
+        self.args = args
+        self.logger = logger
+        self.low_watermark = max(0, int(args.prefetch * args.adapt_low_watermark_ratio))
+        self.high_watermark = max(self.low_watermark + 1, int(args.prefetch * args.adapt_high_watermark_ratio))
+        self.mint_backlog_trigger = max(1, int(args.adapt_mint_backlog_trigger))
+        self.mint_mode_fetchers = max(0, int(args.adapt_mint_mode_fetchers))
+        self.log_interval = max(1.0, float(args.adapt_log_interval))
+        self.lock = threading.Lock()
+        self.mode = ""
+        self.last_log = 0.0
+        self.challenge_ok = 0
+        self.challenge_fail = 0
+        self.mint_ok = 0
+        self.mint_fail = 0
+
+    def record_challenge_success(self) -> None:
+        with self.lock:
+            self.challenge_ok += 1
+
+    def record_challenge_failure(self) -> None:
+        with self.lock:
+            self.challenge_fail += 1
+
+    def record_mint_success(self) -> None:
+        with self.lock:
+            self.mint_ok += 1
+
+    def record_mint_failure(self) -> None:
+        with self.lock:
+            self.mint_fail += 1
+
+    def choose_mode(self, challenge_size: int, mint_size: int) -> str:
+        if challenge_size <= self.low_watermark:
+            return "challenge"
+        if mint_size >= self.mint_backlog_trigger and challenge_size >= self.low_watermark:
+            return "mint"
+        if mint_size > 0 and challenge_size >= self.high_watermark:
+            return "mint"
+        return "balanced"
+
+    def snapshot(self, challenge_queue: queue.Queue[dict[str, Any]], mint_queue: queue.Queue[dict[str, Any]]) -> tuple[str, int, int]:
+        challenge_size = challenge_queue.qsize()
+        mint_size = mint_queue.qsize()
+        mode = self.choose_mode(challenge_size, mint_size)
+        should_log = False
+        with self.lock:
+            if mode != self.mode:
+                self.mode = mode
+                should_log = True
+            elif time.monotonic() - self.last_log >= self.log_interval:
+                should_log = True
+            if should_log:
+                self.last_log = time.monotonic()
+                challenge_ok = self.challenge_ok
+                challenge_fail = self.challenge_fail
+                mint_ok = self.mint_ok
+                mint_fail = self.mint_fail
+        if should_log:
+            self.logger.log(
+                f"adaptive mode={mode} challenge_queue={challenge_size}/{self.args.prefetch} "
+                f"mint_backlog={mint_size}/{self.args.mint_backlog} "
+                f"watermark={self.low_watermark}-{self.high_watermark} "
+                f"api_counts challenge_ok={challenge_ok} challenge_fail={challenge_fail} "
+                f"mint_ok={mint_ok} mint_fail={mint_fail}"
+            )
+        return mode, challenge_size, mint_size
+
+    def should_fetch_challenge(
+        self,
+        worker_id: int,
+        challenge_queue: queue.Queue[dict[str, Any]],
+        mint_queue: queue.Queue[dict[str, Any]],
+    ) -> bool:
+        mode, challenge_size, _mint_size = self.snapshot(challenge_queue, mint_queue)
+        if challenge_queue.full():
+            return False
+        if mode == "challenge":
+            return True
+        if mode == "mint":
+            return worker_id <= self.mint_mode_fetchers and challenge_size < self.high_watermark
+        return challenge_size < self.high_watermark
+
+    def should_submit_mint_now(
+        self,
+        challenge_queue: queue.Queue[dict[str, Any]],
+        mint_queue: queue.Queue[dict[str, Any]],
+        queued_at: float,
+    ) -> bool:
+        mode, challenge_size, mint_size = self.snapshot(challenge_queue, mint_queue)
+        if mode == "mint":
+            return True
+        if mint_size + 1 >= self.mint_backlog_trigger:
+            return True
+        if challenge_size >= int(max(0, self.args.prefetch) * max(0.0, self.args.mint_defer_until_challenges_ratio)):
+            return True
+        max_defer = max(0.0, self.args.mint_max_defer)
+        return bool(max_defer and time.time() - queued_at >= max_defer)
+
+
 def challenge_fetcher(
     worker_id: int,
     api: Rpow2Api,
     args: argparse.Namespace,
     challenge_queue: queue.Queue[dict[str, Any]],
+    mint_queue: queue.Queue[dict[str, Any]],
     stop_event: threading.Event,
     throttle: ApiThrottle,
+    scheduler: AdaptiveScheduler,
     logger: LiveLogger,
 ) -> None:
     while RUNNING and not stop_event.is_set():
         if not throttle.wait(stop_event):
             break
         try:
-            if challenge_queue.full():
+            if not scheduler.should_fetch_challenge(worker_id, challenge_queue, mint_queue):
                 time.sleep(0.05)
                 continue
             challenge = api.challenge()
             throttle.record_success()
+            scheduler.record_challenge_success()
             challenge_queue.put(challenge, timeout=1)
             if args.fetch_log_interval and worker_id == 1:
                 logger.log(f"prefetch queue={challenge_queue.qsize()}/{args.prefetch}")
@@ -579,6 +683,7 @@ def challenge_fetcher(
                 logger.log(f"challenge worker {worker_id} fatal auth error: {exc}")
                 stop_event.set()
                 break
+            scheduler.record_challenge_failure()
             retryable = throttle.record_failure(exc)
             if not retryable:
                 logger.log(f"challenge worker {worker_id} non-retryable error: {exc}")
@@ -592,21 +697,12 @@ def wait_for_mint_turn(
     mint_queue: queue.Queue[dict[str, Any]],
     item: dict[str, Any],
     stop_event: threading.Event,
+    scheduler: AdaptiveScheduler,
 ) -> bool:
-    target_challenges = int(max(0, args.prefetch) * max(0.0, args.mint_defer_until_challenges_ratio))
-    if target_challenges <= 0:
-        return True
-
     queued_at = float(item.get("queued_at", time.time()))
-    max_defer = max(0.0, args.mint_max_defer)
-    priority_backlog = max(0, args.mint_priority_backlog)
 
     while RUNNING and not stop_event.is_set():
-        if challenge_queue.qsize() >= target_challenges:
-            return True
-        if priority_backlog and mint_queue.qsize() + 1 >= priority_backlog:
-            return True
-        if max_defer and time.time() - queued_at >= max_defer:
+        if scheduler.should_submit_mint_now(challenge_queue, mint_queue, queued_at):
             return True
         time.sleep(0.1)
     return False
@@ -623,6 +719,7 @@ def mint_worker(
     store: MintStore,
     throttle: ApiThrottle,
     owner: str,
+    scheduler: AdaptiveScheduler,
     logger: LiveLogger,
 ) -> None:
     while RUNNING and not stop_event.is_set():
@@ -632,7 +729,7 @@ def mint_worker(
             continue
 
         try:
-            if not wait_for_mint_turn(args, challenge_queue, mint_queue, item, stop_event):
+            if not wait_for_mint_turn(args, challenge_queue, mint_queue, item, stop_event, scheduler):
                 continue
             while RUNNING and not stop_event.is_set():
                 if not throttle.wait(stop_event):
@@ -640,6 +737,7 @@ def mint_worker(
                 try:
                     minted_token = api.mint(str(item["challenge_id"]), str(item["nonce"]))
                     throttle.record_success()
+                    scheduler.record_mint_success()
                     store.mark_done(str(item["challenge_id"]))
                     minted = state.add_minted()
                     logger.log(
@@ -662,6 +760,7 @@ def mint_worker(
                         )
                         break
                     store.mark_attempt(str(item["challenge_id"]), exc, owner, args.mint_lease_seconds)
+                    scheduler.record_mint_failure()
                     throttle.record_failure(exc)
                     sleep_while_running(args.retry_sleep)
         finally:
@@ -698,19 +797,31 @@ def command_run(args: argparse.Namespace) -> int:
     stop_event = threading.Event()
     challenge_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max(1, int(args.prefetch)))
     mint_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max(1, int(args.mint_backlog)))
+    scheduler = AdaptiveScheduler(args, logger)
 
     logger.log(
         f"gpu protocol miner starting api={args.api_url} device={args.device} "
         f"cookie_pairs={len(cookie.split('; '))} "
         f"prefetch={args.prefetch} challenge_workers={args.challenge_workers} "
-        f"mint_workers={args.mint_workers} mint_defer_ratio={args.mint_defer_until_challenges_ratio} "
+        f"mint_workers={args.mint_workers} adaptive_low={scheduler.low_watermark} "
+        f"adaptive_high={scheduler.high_watermark} mint_trigger={scheduler.mint_backlog_trigger} "
         f"mint_store={args.mint_store}"
     )
 
     fetch_threads = [
         threading.Thread(
             target=challenge_fetcher,
-            args=(worker_id, api, args, challenge_queue, stop_event, challenge_throttle, logger),
+            args=(
+                worker_id,
+                api,
+                args,
+                challenge_queue,
+                mint_queue,
+                stop_event,
+                challenge_throttle,
+                scheduler,
+                logger,
+            ),
             daemon=True,
         )
         for worker_id in range(1, max(1, int(args.challenge_workers)) + 1)
@@ -729,6 +840,7 @@ def command_run(args: argparse.Namespace) -> int:
                 store,
                 mint_throttle,
                 mint_owner,
+                scheduler,
                 logger,
             ),
             daemon=True,
@@ -938,6 +1050,16 @@ def daemon_start(args: argparse.Namespace) -> int:
         str(args.mint_priority_backlog),
         "--mint-lease-seconds",
         str(args.mint_lease_seconds),
+        "--adapt-low-watermark-ratio",
+        str(args.adapt_low_watermark_ratio),
+        "--adapt-high-watermark-ratio",
+        str(args.adapt_high_watermark_ratio),
+        "--adapt-mint-backlog-trigger",
+        str(args.adapt_mint_backlog_trigger),
+        "--adapt-mint-mode-fetchers",
+        str(args.adapt_mint_mode_fetchers),
+        "--adapt-log-interval",
+        str(args.adapt_log_interval),
         "--error-log-interval",
         str(args.error_log_interval),
         "--fetch-log-interval",
@@ -1042,6 +1164,11 @@ def add_common_options(parser: argparse.ArgumentParser, include_lines: bool = Fa
     parser.add_argument("--mint-max-defer", type=float, default=15.0)
     parser.add_argument("--mint-priority-backlog", type=int, default=32)
     parser.add_argument("--mint-lease-seconds", type=float, default=300.0)
+    parser.add_argument("--adapt-low-watermark-ratio", type=float, default=0.2)
+    parser.add_argument("--adapt-high-watermark-ratio", type=float, default=0.65)
+    parser.add_argument("--adapt-mint-backlog-trigger", type=int, default=16)
+    parser.add_argument("--adapt-mint-mode-fetchers", type=int, default=1)
+    parser.add_argument("--adapt-log-interval", type=float, default=10.0)
     parser.add_argument("--error-log-interval", type=float, default=15.0)
     parser.add_argument("--fetch-log-interval", type=int, default=0)
     parser.add_argument("--once", action="store_true")
