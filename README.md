@@ -37,18 +37,21 @@ The installer will:
 
 ## Defaults
 
-Default runtime:
+Default runtime is speed-first:
 
 ```text
 RPOW2_LANES=2
-RPOW2_PREFETCH=96
-RPOW2_FETCHERS=8
+RPOW2_PROFILE=fast
+RPOW2_TIMEOUT=12
+RPOW2_RETRY_SLEEP=1
+RPOW2_PREFETCH=256
+RPOW2_FETCHERS=32
 RPOW2_MINTERS=8
-RPOW2_CHALLENGE_BACKOFF_MIN=1
-RPOW2_CHALLENGE_BACKOFF_MAX=60
+RPOW2_CHALLENGE_BACKOFF_MIN=0.5
+RPOW2_CHALLENGE_BACKOFF_MAX=12
 RPOW2_MINT_DEFER_RATIO=0.5
 RPOW2_MINT_MAX_DEFER=15
-RPOW2_ERROR_LOG_INTERVAL=20
+RPOW2_ERROR_LOG_INTERVAL=5
 ```
 
 Override when installing:
@@ -57,10 +60,22 @@ Override when installing:
 RPOW2_LANES=2 RPOW2_PREFETCH=128 RPOW2_FETCHERS=12 RPOW2_MINTERS=12 bash install.sh
 ```
 
+Fast restart:
+
+```bash
+/root/rpow2_gpu_fleet.sh restart 2
+```
+
+Turbo restart for slow or unstable `/challenge`:
+
+```bash
+/root/rpow2_gpu_fleet.sh restart-turbo 2
+```
+
 If logs show many `SSL EOF`, `Connection reset`, or `HTTP 500`, lower API pressure:
 
 ```bash
-RPOW2_PREFETCH=64 RPOW2_FETCHERS=4 RPOW2_MINTERS=2 /root/rpow2_gpu_fleet.sh restart 1
+/root/rpow2_gpu_fleet.sh restart-balanced 1
 ```
 
 If the GPU is often waiting for challenges and API errors are low, increase challenge fetch capacity first:

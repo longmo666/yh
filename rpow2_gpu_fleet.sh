@@ -7,24 +7,67 @@ MINER="/root/rpow2_gpu.py"
 FLEET_LOG="/root/rpow2_gpu_fleet.log"
 PID_FILE="/root/rpow2_gpu_fleet.pids"
 LEGACY_BASE="/root/rpow2_gpu"
-PREFETCH="${RPOW2_PREFETCH:-96}"
-FETCHERS="${RPOW2_FETCHERS:-8}"
-MINTERS="${RPOW2_MINTERS:-8}"
-CHALLENGE_BACKOFF_MIN="${RPOW2_CHALLENGE_BACKOFF_MIN:-1}"
-CHALLENGE_BACKOFF_MAX="${RPOW2_CHALLENGE_BACKOFF_MAX:-60}"
+PROFILE="${RPOW2_PROFILE:-fast}"
+if [ "$ACTION" = "aggressive" ]; then
+  ACTION="start"
+  PROFILE="fast"
+elif [ "$ACTION" = "restart-aggressive" ]; then
+  ACTION="restart"
+  PROFILE="fast"
+elif [ "$ACTION" = "turbo" ]; then
+  ACTION="start"
+  PROFILE="turbo"
+elif [ "$ACTION" = "restart-turbo" ]; then
+  ACTION="restart"
+  PROFILE="turbo"
+elif [ "$ACTION" = "balanced" ]; then
+  ACTION="start"
+  PROFILE="balanced"
+elif [ "$ACTION" = "restart-balanced" ]; then
+  ACTION="restart"
+  PROFILE="balanced"
+fi
+
+if [ "$PROFILE" = "turbo" ]; then
+  TIMEOUT="${RPOW2_TIMEOUT:-8}"
+  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-0.5}"
+  PREFETCH="${RPOW2_PREFETCH:-512}"
+  FETCHERS="${RPOW2_FETCHERS:-64}"
+  MINTERS="${RPOW2_MINTERS:-12}"
+  CHALLENGE_BACKOFF_MIN="${RPOW2_CHALLENGE_BACKOFF_MIN:-0.25}"
+  CHALLENGE_BACKOFF_MAX="${RPOW2_CHALLENGE_BACKOFF_MAX:-6}"
+  ERROR_LOG_INTERVAL="${RPOW2_ERROR_LOG_INTERVAL:-3}"
+elif [ "$PROFILE" = "fast" ]; then
+  TIMEOUT="${RPOW2_TIMEOUT:-12}"
+  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-1}"
+  PREFETCH="${RPOW2_PREFETCH:-256}"
+  FETCHERS="${RPOW2_FETCHERS:-32}"
+  MINTERS="${RPOW2_MINTERS:-8}"
+  CHALLENGE_BACKOFF_MIN="${RPOW2_CHALLENGE_BACKOFF_MIN:-0.5}"
+  CHALLENGE_BACKOFF_MAX="${RPOW2_CHALLENGE_BACKOFF_MAX:-12}"
+  ERROR_LOG_INTERVAL="${RPOW2_ERROR_LOG_INTERVAL:-5}"
+else
+  TIMEOUT="${RPOW2_TIMEOUT:-45}"
+  RETRY_SLEEP="${RPOW2_RETRY_SLEEP:-3}"
+  PREFETCH="${RPOW2_PREFETCH:-96}"
+  FETCHERS="${RPOW2_FETCHERS:-8}"
+  MINTERS="${RPOW2_MINTERS:-8}"
+  CHALLENGE_BACKOFF_MIN="${RPOW2_CHALLENGE_BACKOFF_MIN:-1}"
+  CHALLENGE_BACKOFF_MAX="${RPOW2_CHALLENGE_BACKOFF_MAX:-60}"
+  ERROR_LOG_INTERVAL="${RPOW2_ERROR_LOG_INTERVAL:-20}"
+fi
 MINT_BACKOFF_MIN="${RPOW2_MINT_BACKOFF_MIN:-2}"
 MINT_BACKOFF_MAX="${RPOW2_MINT_BACKOFF_MAX:-60}"
 MINT_DEFER_RATIO="${RPOW2_MINT_DEFER_RATIO:-0.5}"
 MINT_MAX_DEFER="${RPOW2_MINT_MAX_DEFER:-15}"
 MINT_PRIORITY_BACKLOG="${RPOW2_MINT_PRIORITY_BACKLOG:-32}"
 MINT_LEASE_SECONDS="${RPOW2_MINT_LEASE_SECONDS:-300}"
-ERROR_LOG_INTERVAL="${RPOW2_ERROR_LOG_INTERVAL:-20}"
 RUN_ARGS=(
   --device 0
   --batch-iters 1024
   --progress-interval 10
-  --retry-sleep 3
-  --timeout 45
+  --retry-sleep "$RETRY_SLEEP"
+  --timeout "$TIMEOUT"
   --prefetch "$PREFETCH"
   --challenge-workers "$FETCHERS"
   --mint-workers "$MINTERS"
@@ -121,7 +164,7 @@ case "$ACTION" in
 
     : > "$PID_FILE"
     echo "starting ${LANES} GPU mining lanes log=${FLEET_LOG} pid_file=${PID_FILE}"
-    echo "internal_pipeline prefetch=${PREFETCH} challenge_workers=${FETCHERS} mint_workers=${MINTERS} challenge_backoff=${CHALLENGE_BACKOFF_MIN}-${CHALLENGE_BACKOFF_MAX}s mint_defer_ratio=${MINT_DEFER_RATIO}"
+    echo "internal_pipeline profile=${PROFILE} timeout=${TIMEOUT}s retry_sleep=${RETRY_SLEEP}s prefetch=${PREFETCH} challenge_workers=${FETCHERS} mint_workers=${MINTERS} challenge_backoff=${CHALLENGE_BACKOFF_MIN}-${CHALLENGE_BACKOFF_MAX}s mint_defer_ratio=${MINT_DEFER_RATIO}"
     for i in $(seq 1 "$LANES"); do
       setsid env RPOW2_LANE="$i" python3 -u "$MINER" run "${RUN_ARGS[@]}" >> "$FLEET_LOG" 2>&1 &
       pid="$!"
@@ -143,7 +186,7 @@ case "$ACTION" in
     ;;
   restart)
     "$0" stop-all
-    "$0" start "$LANES"
+    RPOW2_PROFILE="$PROFILE" "$0" start "$LANES"
     ;;
   status)
     echo "running_lanes=$(running_count)"
@@ -172,9 +215,11 @@ case "$ACTION" in
     ls -lh "$FLEET_LOG" "$PID_FILE" 2>/dev/null || true
     ;;
   *)
-    echo "usage: $0 {start|stop|stop-all|restart|status|count|balance|tail|clean} [lanes]" >&2
+    echo "usage: $0 {start|aggressive|turbo|balanced|stop|stop-all|restart|restart-aggressive|restart-turbo|restart-balanced|status|count|balance|tail|clean} [lanes]" >&2
     echo "examples:" >&2
-    echo "  $0 restart 258" >&2
+    echo "  $0 restart 2" >&2
+    echo "  $0 restart-turbo 2" >&2
+    echo "  $0 restart-balanced 2" >&2
     echo "  $0 status" >&2
     echo "  $0 tail" >&2
     exit 2
